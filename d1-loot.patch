@@ -1,0 +1,175 @@
+diff --git a/Dawn/src/server/bap/encrypted/activity_message/lost_sector_rewards.cpp b/Dawn/src/server/bap/encrypted/activity_message/lost_sector_rewards.cpp
+index 3fefc34..2d7d57e 100644
+--- a/Dawn/src/server/bap/encrypted/activity_message/lost_sector_rewards.cpp
++++ b/Dawn/src/server/bap/encrypted/activity_message/lost_sector_rewards.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "../../../../core/logging/log.h"
+ #include "../../../runtime/activity/lost_sector_reward_items.h"
++#include "../../../runtime/activity/d1_loot_drops.h"
+ #include "../../../../state/runtime/runtime.h"
+ #include "../../../runtime/activity/native_activity_runtime.h"
+ #include "../../../runtime/activity/lost_sector_reward_policy.h"
+@@ -18,7 +19,7 @@
+ 
+ namespace dawn::server::bap::encrypted::lost_sector_rewards {
+ namespace {
+-namespace rewards=server::runtime::activity::lost_sector::reward_items;
++namespace loot=server::runtime::activity::d1_loot;
+ struct Claim final {
+     state::activity::ActivityInstanceKey activity{};
+     std::uint64_t account{},character{},boot{},seed{},retryAt{};
+@@ -101,8 +102,14 @@ bool consume(Session& session,Scratch& scratch,std::span<std::byte> response,
+         for(std::size_t i=0;i<session.queuez.family4ResidentCount;++i)
+             if(session.queuez.family4Residents[i].objectSoid==claim.character) {resident=true;break;}
+         if(!resident)continue;
+-        const auto reward=rewards::world(claim.seed,static_cast<std::uint8_t>(character->characterClass));
++        loot::Drop reward{};
++        try {reward=loot::resolve({claim.seed,static_cast<std::uint8_t>(character->characterClass)});}
++        catch(...) {report("retry_roll",claim);continue;}
+         if(!reward.item)return false;
++        core::log::writef(core::log::Channel::server,core::log::Level::info,
++            "ev=d1_loot engram=%u result=%u item=0x%08X pool=%zu",
++            static_cast<unsigned>(reward.roll.engram),static_cast<unsigned>(reward.roll.result),
++            reward.item,reward.pool);
+         claim.retryAt=now+kRetryMilliseconds;
+         touchesScratch=true;std::size_t size{};auto nonce=session.sendNonce;
+         auto outcome=std::make_unique<ServiceOutcome>();
+diff --git a/Dawn/src/server/runtime/activity/d1_loot_drops.h b/Dawn/src/server/runtime/activity/d1_loot_drops.h
+new file mode 100644
+index 0000000..5741845
+--- /dev/null
++++ b/Dawn/src/server/runtime/activity/d1_loot_drops.h
+@@ -0,0 +1,81 @@
++#pragma once
++#include <vector>
++
++#include "d1_loot_policy.h"
++#include "lost_sector_reward_items.h"
++#include "../../web_service/festival_bag_gear.h"
++#include "../../../state/build_data/runtime.h"
++#include "../../../state/runtime/state_account_transaction_helpers.h"
++
++// The drop event: fill a DropEvent, call resolve(), grant the returned item.
++namespace dawn::server::runtime::activity::d1_loot {
++
++struct DropEvent { std::uint64_t seed; std::uint8_t characterClass; };
++struct Drop { std::uint32_t item; std::uint16_t collectible; Roll roll; std::size_t pool; };
++
++/** Optional listener, called on each resolve (including grant retries). Set before gameplay. */
++using Listener = void (*)(const DropEvent&, const Drop&) noexcept;
++inline Listener listener{};
++
++namespace detail {
++namespace data = state::build_data;
++struct Candidate { std::uint32_t item; std::uint16_t collectible; };
++
++/** Checks rarity and equippability against the installed game's own definitions. */
++inline bool inspect(std::uint32_t hash, Rarity wanted, std::size_t& slot) {
++    data::items::Definition item{};
++    data::items::details::Definition detail{};
++    return data::find_item_definition_hash(hash, item)
++        && item.tier == static_cast<std::uint8_t>(wanted)
++        && data::find_configured_item_detail(item.definitionIndex, detail)
++        && detail.instancedDefinitionState == data::items::details::InstancedDefinitionState::instanced
++        && detail.equipmentSlot && *detail.equipmentSlot >= 0
++        && state::runtime::detail::semantic_equipment_slot(
++               static_cast<std::uint8_t>(*detail.equipmentSlot), slot);
++}
++
++inline std::vector<Candidate> pool(Rarity rarity, std::uint8_t characterClass) {
++    std::vector<Candidate> out;
++    const auto add = [&](std::uint32_t hash, std::uint16_t collectible) {
++        for (const auto& have : out) if (have.item == hash) return;
++        out.push_back({hash, collectible});
++    };
++    const auto fits = [&](std::uint8_t c) { return c == 3 || c == characterClass; };
++    constexpr auto none = data::collectibles::kNoCollectibleIndex;
++    std::size_t slot{};
++    // Weapons of any rarity come from the installed Collections table (no class lock).
++    data::collectibles::Definition entry{};
++    for (std::uint16_t i = 0; i < none && data::find_collectible_definition(i, entry); ++i) {
++        data::items::Definition item{};
++        if (data::find_item_definition_index(entry.itemDefinitionIndex, item)
++            && inspect(item.definitionHash, rarity, slot) && slot <= 2)
++            add(item.definitionHash, i);
++    }
++    // Armour needs a class tag, so it comes from Dawn's existing curated lists.
++    for (const auto& g : lost_sector::reward_items::kWorld)
++        if (fits(g.characterClass) && inspect(g.item, rarity, slot)) add(g.item, g.collectible);
++    for (const auto& g : web_service::festival_bags::kLegendaryGear)
++        if (fits(g.characterClass) && inspect(g.hash, rarity, slot)) add(g.hash, none);
++    return out;
++}
++} // namespace detail
++
++/** Returns item == 0 if nothing is eligible. May allocate. */
++inline Drop resolve(const DropEvent& event) {
++    if (event.characterClass > 2) return {};
++    auto state = event.seed;
++    const auto rolled = roll(state);
++    // An empty pool steps down one rarity; it never upgrades.
++    for (auto tier = static_cast<int>(rolled.result); tier >= 1; --tier) {
++        const auto items = detail::pool(static_cast<Rarity>(tier), event.characterClass);
++        if (items.empty()) continue;
++        const auto& chosen = items[next(state) % items.size()];
++        const Drop drop{chosen.item, chosen.collectible,
++                        {rolled.engram, static_cast<Rarity>(tier)}, items.size()};
++        if (listener) listener(event, drop);
++        return drop;
++    }
++    return {};
++}
++
++} // namespace dawn::server::runtime::activity::d1_loot
+diff --git a/Dawn/src/server/runtime/activity/d1_loot_policy.h b/Dawn/src/server/runtime/activity/d1_loot_policy.h
+new file mode 100644
+index 0000000..da35ef7
+--- /dev/null
++++ b/Dawn/src/server/runtime/activity/d1_loot_policy.h
+@@ -0,0 +1,45 @@
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++// Destiny 1 style two-stage loot: an engram colour drops, then it "decrypts".
++// Pure logic with no engine dependencies. The weights are tunable approximations,
++// not official Destiny 1 rates.
++namespace dawn::server::runtime::activity::d1_loot {
++
++/** Values match the installed definition's rarity byte. */
++enum class Rarity : std::uint8_t { common = 1, uncommon, rare, legendary, exotic };
++
++/** Engram colour weights: white, green, blue, purple, yellow. */
++inline constexpr std::array<std::uint32_t, 5> kDropWeights{20, 35, 33, 10, 2};
++/** Percent chance a purple or yellow engram decrypts one rarity lower. */
++inline constexpr std::uint32_t kLegendaryDowngrade = 30;
++inline constexpr std::uint32_t kExoticDowngrade = 25;
++
++struct Roll { Rarity engram; Rarity result; };
++
++/** SplitMix64 step: the same seed always gives the same sequence, so retries cannot reroll. */
++[[nodiscard]] constexpr std::uint64_t next(std::uint64_t& state) noexcept {
++    state += 0x9E3779B97F4A7C15ULL;
++    auto value = state;
++    value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
++    return value ^ (value >> 31);
++}
++
++[[nodiscard]] constexpr Roll roll(std::uint64_t& state) noexcept {
++    std::uint32_t total{};
++    for (const auto weight : kDropWeights) total += weight;
++    auto pick = next(state) % total;
++    std::size_t tier{};
++    while (pick >= kDropWeights[tier]) pick -= kDropWeights[tier++];
++    const auto engram = static_cast<Rarity>(tier + 1);
++    auto result = engram;
++    const auto chance = next(state) % 100;
++    if (engram == Rarity::exotic && chance < kExoticDowngrade) result = Rarity::legendary;
++    if (engram == Rarity::legendary && chance < kLegendaryDowngrade) result = Rarity::rare;
++    return {engram, result};
++}
++
++} // namespace dawn::server::runtime::activity::d1_loot
