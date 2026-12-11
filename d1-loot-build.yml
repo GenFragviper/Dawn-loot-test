@@ -1,0 +1,16 @@
+name: Build Dawn with D1 loot
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026   # the project needs the VS 2026 (v145) toolset
+    steps:
+      - uses: actions/checkout@v4
+      - run: git apply --ignore-whitespace d1-loot.patch
+      - uses: microsoft/setup-msbuild@v2
+      - run: msbuild Dawn/Dawn.vcxproj /m /p:Configuration=Release /p:Platform=x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dawn-d1-loot
+          path: build/x64/Release/steam_api64.dll
+          if-no-files-found: error
